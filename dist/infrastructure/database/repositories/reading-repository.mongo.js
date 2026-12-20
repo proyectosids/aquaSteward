@@ -224,15 +224,14 @@ class ReadingRepositoryMongo {
         }
         const { startDate, endDate } = (0, date_utils_1.getDateRangeFromFilter)(filter);
         const alerts = [];
-        const lastAlertTimeMap = {};
-        const COOLDOWN_TIME = 5 * 60 * 1000; // 5 minutos entre alertas por sensor
         for (const sensor of deposit.sensors) {
             if (!sensor._id || !sensor.state)
                 continue; // Ignorar sensores inactivos
             const sensorObjectId = new mongoose_1.Types.ObjectId(sensor._id);
             const sensorTypeCategory = sensor.type === "PH-4502C" ? "pH" : (sensor.type === "TS300B" ? "Turbidez" : "Nivel");
-            const minVal = sensor.min_value;
-            const maxVal = sensor.max_value;
+            const rules = (0, threshold_utils_1.getEffectiveAlertRules)(sensor);
+            const ruleStates = new Map();
+            let prevValue;
             const buckets = await reading_model_1.default.find({
                 deposit_id: depositObjectId,
                 sensor_id: sensorObjectId,
@@ -242,23 +241,26 @@ class ReadingRepositoryMongo {
                 if (bucket.readings) {
                     for (const r of bucket.readings) {
                         const unit = sensor.type === "HC-SR04" ? "%" : (sensor.unit || "");
-                        const evaluation = (0, threshold_utils_1.evaluateThreshold)(r.value, minVal, maxVal, deposit.name, unit);
-                        if (evaluation.isTriggered) {
-                            const rDate = new Date(r.timestamp);
-                            const rTime = rDate.getTime();
-                            const lastTime = lastAlertTimeMap[sensor.type] || 0;
-                            if (rTime - lastTime >= COOLDOWN_TIME) {
-                                lastAlertTimeMap[sensor.type] = rTime;
+                        const rDate = new Date(r.timestamp);
+                        const rTime = rDate.getTime();
+                        for (let i = 0; i < rules.length; i++) {
+                            const rule = rules[i];
+                            const ruleKey = `${rule.condition}:${rule.value}`;
+                            const isTriggered = ruleStates.get(ruleKey) ?? false;
+                            const transition = (0, threshold_utils_1.evaluateRuleTransition)(r.value, sensor.type, rule, isTriggered, deposit.name, unit, prevValue, (0, threshold_utils_1.getOuterExtreme)(i, rules.length));
+                            ruleStates.set(ruleKey, transition.nextTriggered);
+                            if (transition.shouldNotify) {
                                 countByType[sensorTypeCategory] = (countByType[sensorTypeCategory] || 0) + 1;
                                 alerts.push({
-                                    id: r._id?.toString() || `${rTime}`,
+                                    id: `${r._id?.toString() || rTime}-${ruleKey}`,
                                     date: rDate,
                                     type: sensorTypeCategory,
-                                    description: evaluation.message,
-                                    triggerValue: evaluation.triggerValue
+                                    description: transition.message,
+                                    triggerValue: transition.triggerValue
                                 });
                             }
                         }
+                        prevValue = r.value;
                     }
                 }
             }

@@ -55,7 +55,11 @@ const DepositsSchema = new mongoose_1.Schema({
             max_value: {
                 type: Number,
                 required: true
-            }
+            },
+            alert_rules: [{
+                    condition: { type: String, enum: ["lte", "eq", "gte"], required: true },
+                    value: { type: Number, required: true }
+                }]
         }],
 }, {
     versionKey: false,

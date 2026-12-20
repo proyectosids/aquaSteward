@@ -25,8 +25,31 @@ class Deposit {
         this.latitude = data.latitude;
         this.longitude = data.longitude;
         this.owner_id = data.owner_id;
-        // Array de sensores con los valores enviados por el usuario, si no se envían se inicializa vacío.
-        this.sensors = data.sensors || [];
+        // Array de sensores con umbrales redondeados a 1 decimal y alertas ordenadas sin duplicados.
+        this.sensors = (data.sensors || []).map((sensor) => {
+            // Desempaqueta subdocumentos de Mongoose para no perder getters al copiar con spread.
+            const plain = typeof sensor.toObject === "function" ? sensor.toObject() : sensor;
+            const normalized = { ...plain };
+            if (typeof sensor.min_value === "number" && Number.isFinite(sensor.min_value)) {
+                normalized.min_value = (0, number_utils_1.roundTo1Decimal)(sensor.min_value);
+            }
+            if (typeof sensor.max_value === "number" && Number.isFinite(sensor.max_value)) {
+                normalized.max_value = (0, number_utils_1.roundTo1Decimal)(sensor.max_value);
+            }
+            if (Array.isArray(sensor.alert_rules)) {
+                const seen = new Set();
+                normalized.alert_rules = sensor.alert_rules
+                    .map((r) => ({ ...r, value: (0, number_utils_1.roundTo1Decimal)(r.value) }))
+                    .filter((r) => {
+                    if (seen.has(r.value))
+                        return false;
+                    seen.add(r.value);
+                    return true;
+                })
+                    .sort((a, b) => a.value - b.value);
+            }
+            return normalized;
+        });
         this.createdAt = data.createdAt;
         this.updatedAt = data.updatedAt;
     }
@@ -47,6 +70,17 @@ class Deposit {
             throw new BadRequestError_1.BadRequestError("El espacio vacío debe ser un número positivo.");
         if (!this.isSensorActive("HC-SR04") && !this.isSensorActive("PH-4502C") && !this.isSensorActive("TS300B"))
             throw new BadRequestError_1.BadRequestError("Al menos un sensor debe estar activo");
+        for (const sensor of this.sensors) {
+            if (!sensor.alert_rules)
+                continue;
+            if (!Array.isArray(sensor.alert_rules) || sensor.alert_rules.length > 4)
+                throw new BadRequestError_1.BadRequestError("Cada sensor permite máximo 4 alertas personalizadas.");
+            for (const rule of sensor.alert_rules) {
+                if ((rule.condition !== "lte" && rule.condition !== "eq" && rule.condition !== "gte") || typeof rule.value !== "number" || !Number.isFinite(rule.value)) {
+                    throw new BadRequestError_1.BadRequestError("Regla de alerta inválida.");
+                }
+            }
+        }
     }
     // Transforma los valores crudos de los sensores (fórmulas matemáticas)
     transformRawValue(sensorType, rawValue) {

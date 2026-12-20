@@ -1,6 +1,14 @@
 import { BadRequestError } from "../../infrastructure/errors/BadRequestError";
 import { roundTo1Decimal } from "../utils/number-utils";
 
+export type AlertCondition = "lte" | "eq" | "gte";
+
+export interface AlertRule {
+    _id?: string;
+    condition: AlertCondition;
+    value: number;
+}
+
 // Define la estructura pura de un sensor en memoria para tipar las propiedades internas de la entidad.
 export interface SensorData {
     _id?: string;
@@ -9,6 +17,7 @@ export interface SensorData {
     unit?: string;
     min_value?: number;
     max_value?: number;
+    alert_rules?: AlertRule[];
 }
 
 // Define los datos requeridos para construir o reconstruir la entidad, permitiendo campos autogenerados como identificadores y fechas.
@@ -51,8 +60,30 @@ export default class Deposit {
         this.latitude = data.latitude;
         this.longitude = data.longitude;
         this.owner_id = data.owner_id;
-        // Array de sensores con los valores enviados por el usuario, si no se envían se inicializa vacío.
-        this.sensors = data.sensors || [];
+        // Array de sensores con umbrales redondeados a 1 decimal y alertas ordenadas sin duplicados.
+        this.sensors = (data.sensors || []).map((sensor) => {
+            // Desempaqueta subdocumentos de Mongoose para no perder getters al copiar con spread.
+            const plain: SensorData = typeof (sensor as any).toObject === "function" ? (sensor as any).toObject() : sensor;
+            const normalized: SensorData = { ...plain };
+            if (typeof sensor.min_value === "number" && Number.isFinite(sensor.min_value)) {
+                normalized.min_value = roundTo1Decimal(sensor.min_value);
+            }
+            if (typeof sensor.max_value === "number" && Number.isFinite(sensor.max_value)) {
+                normalized.max_value = roundTo1Decimal(sensor.max_value);
+            }
+            if (Array.isArray(sensor.alert_rules)) {
+                const seen = new Set<number>();
+                normalized.alert_rules = sensor.alert_rules
+                    .map((r) => ({ ...r, value: roundTo1Decimal(r.value) }))
+                    .filter((r) => {
+                        if (seen.has(r.value)) return false;
+                        seen.add(r.value);
+                        return true;
+                    })
+                    .sort((a, b) => a.value - b.value);
+            }
+            return normalized;
+        });
 
         this.createdAt = data.createdAt;
         this.updatedAt = data.updatedAt;
@@ -73,6 +104,15 @@ export default class Deposit {
         if (this.installation_height == null || this.installation_height < 0) throw new BadRequestError("La altura de instalación debe ser un número positivo.");
         if (this.fill_gap == null || this.fill_gap < 0) throw new BadRequestError("El espacio vacío debe ser un número positivo.");
         if (!this.isSensorActive("HC-SR04") && !this.isSensorActive("PH-4502C") && !this.isSensorActive("TS300B")) throw new BadRequestError("Al menos un sensor debe estar activo");
+        for (const sensor of this.sensors) {
+            if (!sensor.alert_rules) continue;
+            if (!Array.isArray(sensor.alert_rules) || sensor.alert_rules.length > 4) throw new BadRequestError("Cada sensor permite máximo 4 alertas personalizadas.");
+            for (const rule of sensor.alert_rules) {
+                if ((rule.condition !== "lte" && rule.condition !== "eq" && rule.condition !== "gte") || typeof rule.value !== "number" || !Number.isFinite(rule.value)) {
+                    throw new BadRequestError("Regla de alerta inválida.");
+                }
+            }
+        }
     }
 
     // Transforma los valores crudos de los sensores (fórmulas matemáticas)

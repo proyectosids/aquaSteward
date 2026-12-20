@@ -10,6 +10,7 @@ const connect_db_1 = __importDefault(require("./infrastructure/config/connect-db
 const mongoose_1 = __importDefault(require("mongoose"));
 const broker_1 = require("./infrastructure/network/broker");
 const sensor_listener_1 = __importDefault(require("./infrastructure/network/sensor_listener"));
+const processReadings_usecase_1 = require("./app/usecases/readings/processReadings.usecase");
 const configuredPort = Number(process.env.PORT);
 const port = Number.isInteger(configuredPort) && configuredPort > 0
     ? configuredPort
@@ -18,7 +19,7 @@ const port = Number.isInteger(configuredPort) && configuredPort > 0
 app_1.server.listen(port, "0.0.0.0", async () => {
     await (0, connect_db_1.default)();
     console.log(`Servidor corriendo en puerto ${port}`);
-    // Conexión a HiveMQ
+    // Conexión al broker MQTT
     (0, broker_1.initMQTT)();
     // Se escuchan los mensajes MQTT de los sensores.
     (0, sensor_listener_1.default)(app_1.io);
@@ -39,6 +40,7 @@ const shutdown = async (signal) => {
         await new Promise((resolve, reject) => {
             app_1.server.close((error) => error ? reject(error) : resolve());
         });
+        await (0, processReadings_usecase_1.flushPendingReadings)();
         await Promise.all([
             (0, broker_1.disconnectMQTT)(),
             mongoose_1.default.disconnect()

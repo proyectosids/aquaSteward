@@ -30,7 +30,7 @@ const UserSchema = new mongoose_1.Schema({
     assigned_deposits: [{
             role: {
                 type: String,
-                enum: ['owner', 'analyst', 'admin', "technician"]
+                enum: ['owner', 'analyst', 'admin']
             },
             deposit_id: {
                 type: mongoose_1.Schema.Types.ObjectId

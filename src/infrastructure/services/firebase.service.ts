@@ -37,7 +37,8 @@ export const sendPushNotification = async (
     tokens: string[],
     title: string,
     body: string,
-    data?: Record<string, string>
+    data?: Record<string, string>,
+    tag?: string
 ): Promise<void> => {
     if (!isFirebaseInitialized || tokens.length === 0) {
         return;
@@ -54,12 +55,13 @@ export const sendPushNotification = async (
                 title,
                 body,
             },
-            data: data || {},
+            data: tag ? { ...(data || {}), tag } : (data || {}),
             android: {
                 notification: {
                     channelId: "high_importance_channel",
                     sound: "default",
-                    priority: "high" as const
+                    priority: "high" as const,
+                    ...(tag ? { tag } : {})
                 }
             },
             apns: {
@@ -69,7 +71,8 @@ export const sendPushNotification = async (
                         badge: 1
                     }
                 }
-            }
+            },
+            ...(tag ? { webpush: { notification: { tag } } } : {})
         };
 
         const response = await getMessaging().sendEachForMulticast(message);

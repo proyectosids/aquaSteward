@@ -6,6 +6,7 @@ import connectDB from "./infrastructure/config/connect-db";
 import mongoose from "mongoose";
 import { disconnectMQTT, initMQTT } from "./infrastructure/network/broker";
 import sensorListener from "./infrastructure/network/sensor_listener";
+import { flushPendingReadings } from "./app/usecases/readings/processReadings.usecase";
 
 const configuredPort = Number(process.env.PORT);
 const port = Number.isInteger(configuredPort) && configuredPort > 0
@@ -16,7 +17,7 @@ const port = Number.isInteger(configuredPort) && configuredPort > 0
 server.listen(port, "0.0.0.0", async () => {
     await connectDB();
     console.log(`Servidor corriendo en puerto ${port}`);
-    // Conexión a HiveMQ
+    // Conexión al broker MQTT
     initMQTT();
     // Se escuchan los mensajes MQTT de los sensores.
     sensorListener(io);
@@ -42,6 +43,8 @@ const shutdown = async (signal: "SIGTERM" | "SIGINT"): Promise<void> => {
         await new Promise<void>((resolve, reject) => {
             server.close((error) => error ? reject(error) : resolve());
         });
+
+        await flushPendingReadings();
 
         await Promise.all([
             disconnectMQTT(),

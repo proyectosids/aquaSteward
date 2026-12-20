@@ -29,7 +29,7 @@ catch (error) {
     console.error("Error leyendo FIREBASE_SERVICE_ACCOUNT_JSON o inicializando Firebase Admin SDK:", error.message);
 }
 // Envía una notificación push a una lista de tokens FCM. Proporciona manejo de errores para ignorar y limpiar automáticamente tokens inválidos/viejos de la base de datos.
-const sendPushNotification = async (tokens, title, body, data) => {
+const sendPushNotification = async (tokens, title, body, data, tag) => {
     if (!isFirebaseInitialized || tokens.length === 0) {
         return;
     }
@@ -44,12 +44,13 @@ const sendPushNotification = async (tokens, title, body, data) => {
                 title,
                 body,
             },
-            data: data || {},
+            data: tag ? { ...(data || {}), tag } : (data || {}),
             android: {
                 notification: {
                     channelId: "high_importance_channel",
                     sound: "default",
-                    priority: "high"
+                    priority: "high",
+                    ...(tag ? { tag } : {})
                 }
             },
             apns: {
@@ -59,7 +60,8 @@ const sendPushNotification = async (tokens, title, body, data) => {
                         badge: 1
                     }
                 }
-            }
+            },
+            ...(tag ? { webpush: { notification: { tag } } } : {})
         };
         const response = await (0, messaging_1.getMessaging)().sendEachForMulticast(message);
         console.log(`Envío multicast FCM: ${response.successCount} exitosas, ${response.failureCount} fallidas.`);

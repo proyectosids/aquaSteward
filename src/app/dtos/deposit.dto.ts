@@ -1,3 +1,5 @@
+import { AlertRule } from "../../domain/entities/deposit";
+
 // Establece la estructura exacta del sensor esperada desde el cliente en una petición HTTP.
 export interface ISensorDTO {
     type: string;
@@ -5,6 +7,7 @@ export interface ISensorDTO {
     unit: string;
     min_value?: number;
     max_value: number;
+    alert_rules?: AlertRule[];
 }
 
 // Define el contrato estricto de entrada para crear un depósito, excluyendo identificadores y fechas para prevenir inyección de datos (Mass Assignment / Asignación Masiva).

@@ -17,7 +17,7 @@ export default class DepositRepositoryMongo implements IDepositRepository {
             latitude: document.latitude,
             longitude: document.longitude,
             owner_id: document.owner_id?.toString(),
-            sensors: document.sensors,
+            sensors: document.sensors.map((s: any) => (typeof s.toObject === "function" ? s.toObject() : s)),
             createdAt: document.createdAt,
             updatedAt: document.updatedAt
         });

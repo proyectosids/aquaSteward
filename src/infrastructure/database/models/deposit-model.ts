@@ -1,5 +1,11 @@
 import { Schema, model, Document } from "mongoose";
 
+export interface IAlertRuleDoc {
+    _id?: any;
+    condition: "lte" | "eq" | "gte";
+    value: number;
+}
+
 export interface ISensorDoc {
     _id?: any;
     type: string;
@@ -7,6 +13,7 @@ export interface ISensorDoc {
     unit: string;
     min_value?: number;
     max_value?: number;
+    alert_rules?: IAlertRuleDoc[];
 }
 
 // Interfaz que tipa los documentos de la colección Deposits. Se extiende de Document para tener acceso a los métodos de Mongoose.
@@ -78,7 +85,11 @@ const DepositsSchema = new Schema<IDepositsDoc>({
         max_value: {
             type: Number,
             required: true
-        }
+        },
+        alert_rules: [{
+            condition: { type: String, enum: ["lte", "eq", "gte"], required: true },
+            value: { type: Number, required: true }
+        }]
     }],
 }, {
     versionKey: false,

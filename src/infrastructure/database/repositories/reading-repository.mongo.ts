@@ -5,7 +5,7 @@ import DepositsModel from "../models/deposit-model";
 import { Types } from "mongoose";
 import { roundTo1Decimal, formatCleanNumber } from "../../../domain/utils/number-utils";
 import { getDateRangeFromFilter } from "../../../domain/utils/date-utils";
-import { evaluateThreshold } from "../../../domain/utils/threshold-utils";
+import { evaluateThreshold, evaluateRuleTransition, getEffectiveAlertRules, getOuterExtreme } from "../../../domain/utils/threshold-utils";
 
 // Implementación del repositorio de lecturas usando el bucket pattern en MongoDB.
 export default class ReadingRepositoryMongo implements IReadingRepository {
@@ -273,16 +273,15 @@ export default class ReadingRepositoryMongo implements IReadingRepository {
 
         const { startDate, endDate } = getDateRangeFromFilter(filter);
         const alerts: ReportAlertItem[] = [];
-        const lastAlertTimeMap: Record<string, number> = {};
-        const COOLDOWN_TIME = 5 * 60 * 1000; // 5 minutos entre alertas por sensor
 
         for (const sensor of deposit.sensors) {
             if (!sensor._id || !sensor.state) continue; // Ignorar sensores inactivos
 
             const sensorObjectId = new Types.ObjectId(sensor._id);
             const sensorTypeCategory = sensor.type === "PH-4502C" ? "pH" : (sensor.type === "TS300B" ? "Turbidez" : "Nivel");
-            const minVal = sensor.min_value;
-            const maxVal = sensor.max_value;
+            const rules = getEffectiveAlertRules(sensor);
+            const ruleStates = new Map<string, boolean>();
+            let prevValue: number | undefined;
 
             const buckets = await ReadingsBucketModel.find({
                 deposit_id: depositObjectId,
@@ -294,25 +293,26 @@ export default class ReadingRepositoryMongo implements IReadingRepository {
                 if (bucket.readings) {
                     for (const r of bucket.readings) {
                         const unit = sensor.type === "HC-SR04" ? "%" : (sensor.unit || "");
-                        const evaluation = evaluateThreshold(r.value, minVal, maxVal, deposit.name, unit);
-
-                        if (evaluation.isTriggered) {
-                            const rDate = new Date(r.timestamp);
-                            const rTime = rDate.getTime();
-                            const lastTime = lastAlertTimeMap[sensor.type] || 0;
-
-                            if (rTime - lastTime >= COOLDOWN_TIME) {
-                                lastAlertTimeMap[sensor.type] = rTime;
+                        const rDate = new Date(r.timestamp);
+                        const rTime = rDate.getTime();
+                        for (let i = 0; i < rules.length; i++) {
+                            const rule = rules[i];
+                            const ruleKey = `${rule.condition}:${rule.value}`;
+                            const isTriggered = ruleStates.get(ruleKey) ?? false;
+                            const transition = evaluateRuleTransition(r.value, sensor.type, rule, isTriggered, deposit.name, unit, prevValue, getOuterExtreme(i, rules.length));
+                            ruleStates.set(ruleKey, transition.nextTriggered);
+                            if (transition.shouldNotify) {
                                 countByType[sensorTypeCategory] = (countByType[sensorTypeCategory] || 0) + 1;
                                 alerts.push({
-                                    id: (r as any)._id?.toString() || `${rTime}`,
+                                    id: `${(r as any)._id?.toString() || rTime}-${ruleKey}`,
                                     date: rDate,
                                     type: sensorTypeCategory,
-                                    description: evaluation.message,
-                                    triggerValue: evaluation.triggerValue
+                                    description: transition.message,
+                                    triggerValue: transition.triggerValue
                                 });
                             }
                         }
+                        prevValue = r.value;
                     }
                 }
             }

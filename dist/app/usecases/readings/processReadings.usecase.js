@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.flushPendingReadings = void 0;
 const number_utils_1 = require("../../../domain/utils/number-utils");
 const threshold_utils_1 = require("../../../domain/utils/threshold-utils");
 const reading_1 = __importDefault(require("../../../domain/entities/reading"));
@@ -10,21 +11,33 @@ const notification_model_1 = __importDefault(require("../../../infrastructure/da
 const user_model_1 = __importDefault(require("../../../infrastructure/database/models/user-model"));
 const firebase_service_1 = require("../../../infrastructure/services/firebase.service");
 const mongoose_1 = require("mongoose");
-// Mapa que relaciona cada tópico MQTT con el tipo de sensor correspondiente. Record<string, string> es un mapa donde la clave y el valor son strings.
-const TOPIC_TO_SENSOR = {
-    "distancia": "HC-SR04",
-    "ph": "PH-4502C",
-    "turbidez": "TS300B"
+const TOPIC_TO_SENSOR = { "distancia": "HC-SR04", "ph": "PH-4502C", "turbidez": "TS300B" };
+const SENSOR_DISPLAY_NAMES = { "HC-SR04": "🚨 Alerta de Nivel", "PH-4502C": "🚨 Alerta de pH", "TS300B": "🚨 Alerta de Turbidez" };
+// Estado de cada regla, última lectura y cooldown corto por sensor en memoria.
+// shortcut: en memoria se pierde al reiniciar el servidor; persistir en sensor si se escalan réplicas.
+const triggeredRules = new Map();
+const lastValues = new Map();
+const lastSensorAlertAt = new Map();
+const SENSOR_ALERT_COOLDOWN_MS = 60_000;
+// Acumula lecturas por sensor y guarda el promedio cada 10s sin frenar el tiempo real.
+const PERSIST_INTERVAL_MS = 10_000;
+const pendingBuffers = new Map();
+const persistBuffer = async (key) => {
+    const buffer = pendingBuffers.get(key);
+    if (!buffer)
+        return;
+    pendingBuffers.delete(key);
+    clearTimeout(buffer.timer);
+    const avgValue = (0, number_utils_1.roundTo1Decimal)(buffer.sum / buffer.count);
+    const reading = new reading_1.default({ date: buffer.lastDate, value: avgValue, metadata: buffer.metadata });
+    reading.validate();
+    await buffer.repository.saveBucket(reading);
 };
-// Mapa que asocia el sensor físico con su nombre legible.
-const SENSOR_DISPLAY_NAMES = {
-    "HC-SR04": "🚨 Alerta de Nivel",
-    "PH-4502C": "🚨 Alerta de pH",
-    "TS300B": "🚨 Alerta de Turbidez"
+// Vacía los promedios pendientes antes de apagar el servidor.
+const flushPendingReadings = async () => {
+    await Promise.all([...pendingBuffers.keys()].map((key) => persistBuffer(key)));
 };
-// Control de spam/cooldown en memoria: key = `depositId:sensorType` -> value = timestamp del último envío
-const cooldowns = new Map();
-const COOLDOWN_TIME = 5 * 60 * 1000; // 5 minutos de pausa para evitar el spam de notificaciones.
+exports.flushPendingReadings = flushPendingReadings;
 // Caso de uso genérico que procesa la lectura de cualquier sensor.
 class ProcessReadingsUseCase {
     depositRepository;
@@ -39,58 +52,71 @@ class ProcessReadingsUseCase {
         const sensorType = TOPIC_TO_SENSOR[dto.topicKey];
         if (!sensorType)
             throw new Error(`Tópico desconocido: ${dto.topicKey}`);
-        // Se busca el depósito asociado a la dirección MAC del dispositivo.
         const deposit = await this.depositRepository.findByIp(dto.deviceIp);
         if (!deposit)
             throw new Error(`Dirección MAC desconocida: ${dto.deviceIp}`);
-        // Se verifica que el sensor esté activo en el depósito.
         if (!deposit.isSensorActive(sensorType)) {
             throw new Error(`Sensor ${sensorType} en ${deposit.name} no está activo.`);
         }
-        // Se transforma el valor crudo al valor físico usando la entidad de dominio y se redondea a 1 decimal máximo.
         const processedValue = (0, number_utils_1.roundTo1Decimal)(deposit.transformRawValue(sensorType, dto.rawValue));
-        // Se obtiene el ID del sensor desde la entidad para la metadata de la lectura.
-        const sensor = deposit.sensors.find(sensor => sensor.type === sensorType);
-        const reading = new reading_1.default({
-            date: new Date(),
-            value: processedValue,
-            metadata: {
-                sensor_id: sensor?._id?.toString() ?? sensor?.id,
-                deposits_id: deposit.id,
-                sensor_type: sensorType
-            }
-        });
-        reading.validate();
-        // Se persiste la lectura en el bucket correspondiente.
-        await this.readingRepository.saveBucket(reading);
-        // Se emite el evento al cliente WebSocket a través de nuestro gateway (puerto de salida)
+        const sensor = deposit.sensors.find((s) => s.type === sensorType);
+        const now = new Date();
+        // Se emite el evento en tiempo real antes de esperar la ventana de persistencia.
         this.realTimeGateway.emitDepositUpdate(deposit.id, dto.deviceIp, dto.topicKey, processedValue);
-        // Lógica de Detección de Umbrales y Alerta
+        // Se acumula la lectura para persistir el promedio cada 10 segundos.
+        this.bufferReading(`${deposit.id}:${sensorType}`, {
+            sensor_id: sensor?._id?.toString() ?? sensor?.id,
+            deposits_id: deposit.id,
+            sensor_type: sensorType
+        }, processedValue, now);
+        // Evaluación de reglas: actualiza todas, pero emite máximo 1 alerta (la más cercana) por lectura.
         if (sensor) {
+            const sensorKey = `${deposit.id}:${sensorType}`;
+            const prevValue = lastValues.get(sensorKey);
+            lastValues.set(sensorKey, processedValue);
             const unit = sensorType === "HC-SR04" ? "%" : (sensor.unit || "");
-            const evaluation = (0, threshold_utils_1.evaluateThreshold)(processedValue, sensor.min_value, sensor.max_value, deposit.name, unit);
-            if (evaluation.isTriggered) {
-                await this.triggerAlert(deposit, sensorType, sensor, evaluation.triggerValue, evaluation.message);
+            const rules = (0, threshold_utils_1.getEffectiveAlertRules)(sensor);
+            let best = null;
+            for (let i = 0; i < rules.length; i++) {
+                const rule = rules[i];
+                const ruleVal = (0, number_utils_1.roundTo1Decimal)(rule.value);
+                const ruleKey = `${sensorKey}:${rule.condition}:${ruleVal}`;
+                const isTriggered = triggeredRules.get(ruleKey) ?? false;
+                const transition = (0, threshold_utils_1.evaluateRuleTransition)(processedValue, sensorType, rule, isTriggered, deposit.name, unit, prevValue, (0, threshold_utils_1.getOuterExtreme)(i, rules.length));
+                triggeredRules.set(ruleKey, transition.nextTriggered);
+                if (transition.shouldNotify) {
+                    const distance = Math.abs(processedValue - ruleVal);
+                    if (!best || distance < best.distance) {
+                        best = { ruleVal, triggerValue: transition.triggerValue, message: transition.message, distance };
+                    }
+                }
+            }
+            if (best) {
+                const nowMs = Date.now();
+                if (nowMs - (lastSensorAlertAt.get(sensorKey) ?? 0) >= SENSOR_ALERT_COOLDOWN_MS) {
+                    lastSensorAlertAt.set(sensorKey, nowMs);
+                    await this.triggerAlert(deposit, sensorType, sensor, best.triggerValue, best.message, `${sensorKey}:${best.ruleVal}`);
+                }
             }
         }
-        return {
-            sensorType,
-            deviceIp: dto.deviceIp,
-            processedValue
-        };
+        return { sensorType, deviceIp: dto.deviceIp, processedValue };
     }
-    async triggerAlert(deposit, sensorType, sensor, value, alertMsg) {
-        const cooldownKey = `${deposit.id}:${sensorType}`;
-        const now = Date.now();
-        const lastSent = cooldowns.get(cooldownKey) || 0;
-        if (now - lastSent < COOLDOWN_TIME) {
-            // Evitar spam de alertas durante el periodo de enfriamiento
+    bufferReading(key, metadata, value, date) {
+        const existing = pendingBuffers.get(key);
+        if (existing) {
+            existing.sum += value;
+            existing.count += 1;
+            existing.lastDate = date;
             return;
         }
-        // Registrar cooldown de inmediato
-        cooldowns.set(cooldownKey, now);
+        const timer = setTimeout(() => {
+            void persistBuffer(key).catch((err) => console.error("Error al persistir promedio:", err.message));
+        }, PERSIST_INTERVAL_MS);
+        timer.unref?.();
+        pendingBuffers.set(key, { sum: value, count: 1, lastDate: date, metadata, repository: this.readingRepository, timer });
+    }
+    async triggerAlert(deposit, sensorType, sensor, value, alertMsg, tag) {
         try {
-            // Guardar la alerta/notificación en la Base de Datos
             const typeCategory = sensorType === "PH-4502C" ? "pH" : (sensorType === "TS300B" ? "Turbidez" : "Nivel");
             const notification = new notification_model_1.default({
                 generation_date: new Date(),
@@ -100,14 +126,10 @@ class ProcessReadingsUseCase {
                 description: alertMsg,
                 sensor_id: sensor._id || sensor.id,
                 deposit_id: deposit.id,
-                reading_trigger: {
-                    value: value,
-                    date: new Date()
-                }
+                reading_trigger: { value, date: new Date() }
             });
             await notification.save();
-            // Buscar usuarios asociados al depósito para mandar push.
-            // Se usa $elemMatch para garantizar que deposit_id y status coincidan en el MISMO elemento del array.
+            // Se usa $elemMatch para garantizar que deposit_id y status coincidan en el mismo elemento.
             const depositObjectId = new mongoose_1.Types.ObjectId(deposit.id);
             const users = await user_model_1.default.find({
                 $or: [
@@ -115,20 +137,13 @@ class ProcessReadingsUseCase {
                     { assigned_deposits: { $elemMatch: { deposit_id: depositObjectId, status: "accepted" } } }
                 ]
             });
-            // Recopilar todos los tokens FCM
             const tokens = [];
             for (const user of users) {
-                if (user.fcmTokens && user.fcmTokens.length > 0) {
+                if (user.fcmTokens && user.fcmTokens.length > 0)
                     tokens.push(...user.fcmTokens);
-                }
             }
-            // Enviar notificación push multicast
             if (tokens.length > 0) {
-                const title = `${SENSOR_DISPLAY_NAMES[sensorType]}`;
-                await (0, firebase_service_1.sendPushNotification)(tokens, title, alertMsg, {
-                    depositId: deposit.id,
-                    sensorType: sensorType
-                });
+                await (0, firebase_service_1.sendPushNotification)(tokens, `${SENSOR_DISPLAY_NAMES[sensorType]}`, alertMsg, { type: "alert", depositId: deposit.id, sensorType }, tag);
             }
         }
         catch (error) {
