@@ -12,7 +12,10 @@ function DepositRouter(deps) {
     router.use(auth_1.default);
     router.post("/createDeposit", async (req, res, next) => {
         try {
-            const savedDeposit = await deps.createDepositUseCase.execute(req.body);
+            const savedDeposit = await deps.createDepositUseCase.execute({
+                ...req.body,
+                owner_id: String(req.user.id)
+            });
             return res.status(201).json(savedDeposit);
         }
         catch (error) {

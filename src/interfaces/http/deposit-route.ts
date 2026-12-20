@@ -19,7 +19,10 @@ export function DepositRouter(deps: DepositDependencies): Router {
 
     router.post("/createDeposit", async (req: AuthRequest, res: Response, next: NextFunction) => {
         try {
-            const savedDeposit = await deps.createDepositUseCase.execute(req.body);
+            const savedDeposit = await deps.createDepositUseCase.execute({
+                ...req.body,
+                owner_id: String(req.user.id)
+            });
             return res.status(201).json(savedDeposit);
         } catch (error) {
             next(error);
